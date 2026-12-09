@@ -46,7 +46,7 @@ from telegram.constants import ParseMode
 
 load_dotenv()
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8225875663:AAEtXQt2VUQN31XmHItLXeRoihIDPQc2L4c")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8225875663:AAEtXQt2VUQN31XmHItLXeRoihIDPQc2L4c").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "8020770709"))
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "50"))
 MAX_PROJECTS = int(os.getenv("MAX_PROJECTS", "10"))
@@ -233,100 +233,163 @@ def safe_project_name(name: str) -> str:
 # ============================================================
 
 class ProcessManager:
-    """Tracks running project processes. Start/stop with process group kill."""
+    """Persistent process tracking with safe PID recovery after manager restart."""
 
     def __init__(self):
-        self.processes: Dict[str, subprocess.Popen] = {}
+        self.processes: Dict[str, Any] = {}
         self.start_times: Dict[str, float] = {}
+        self.recover_existing()
+
+    @staticmethod
+    def _valid_project_process(project_id: str, pid: int) -> bool:
+        try:
+            proc = psutil.Process(pid)
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                return False
+            record = db.projects.read().get("projects", {}).get(project_id)
+            if not record:
+                return False
+            expected = str((PROJECTS_DIR / project_id / record.get("entry_file", "main.py")).resolve())
+            cmdline = proc.cmdline()
+            cwd = str(Path(proc.cwd()).resolve())
+            return expected in cmdline and cwd == str((PROJECTS_DIR / project_id).resolve())
+        except (psutil.Error, OSError, ValueError):
+            return False
+
+    def recover_existing(self):
+        """Reconnect to child processes recorded before a manager restart."""
+        data = db.projects.read()
+        changed = False
+        for project_id, record in data.get("projects", {}).items():
+            pid = record.get("pid")
+            if pid and self._valid_project_process(project_id, int(pid)):
+                self.processes[project_id] = int(pid)
+                try:
+                    self.start_times[project_id] = psutil.Process(int(pid)).create_time()
+                except psutil.Error:
+                    self.start_times[project_id] = time.time()
+                record["status"] = "running"
+            elif record.get("status") == "running" or pid:
+                record["status"] = "stopped"
+                record["pid"] = None
+                changed = True
+        if changed:
+            db.projects.write(data)
+
+    def _pid(self, proc: Any) -> Optional[int]:
+        if isinstance(proc, int):
+            return proc if psutil.pid_exists(proc) else None
+        return proc.pid if proc and proc.poll() is None else None
 
     def is_running(self, project_id: str) -> bool:
         proc = self.processes.get(project_id)
-        if proc is None:
+        pid = self._pid(proc) if proc is not None else None
+        if not pid:
             return False
-        return proc.poll() is None
+        return self._valid_project_process(project_id, pid)
 
     def start(self, project_id: str, project_dir: Path, entry_file: str) -> tuple[bool, str]:
         if self.is_running(project_id):
             return False, "Project is already running."
-
+        if not project_dir.is_dir():
+            return False, "Project folder not found."
+        entry_rel = Path(entry_file)
+        if entry_rel.is_absolute() or ".." in entry_rel.parts:
+            return False, "Invalid entry file path."
+        entry_path = (project_dir / entry_rel).resolve()
+        if not entry_path.is_file() or not entry_path.is_relative_to(project_dir.resolve()):
+            return False, f"Entry file not found or unsafe: {entry_file}"
         venv_python = project_dir / "venv" / "bin" / "python"
         if not venv_python.exists():
             return False, "Virtual environment not found. Install dependencies first."
 
-        entry_path = project_dir / entry_file
-        if not entry_path.exists():
-            return False, f"Entry file not found: {entry_file}"
-
-        # Environment: minimal, no secrets from parent
         env = {
             "PATH": str(project_dir / "venv" / "bin") + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(project_dir),
+            "TMPDIR": str(project_dir),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
+        # Optional per-project environment variables. Keep this file private.
+        env_file = project_dir / ".env"
+        if env_file.exists():
+            try:
+                for raw in env_file.read_text(encoding="utf-8").splitlines():
+                    line = raw.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        key, value = line.split("=", 1)
+                        key = key.strip()
+                        if key and key.replace("_", "").isalnum():
+                            env[key] = value.strip().strip("\"'")
+            except OSError as exc:
+                return False, f"Cannot read project .env: {exc}"
 
         log_file = LOGS_DIR / f"{project_id}.log"
         try:
             with open(log_file, "a", encoding="utf-8") as lf:
                 proc = subprocess.Popen(
-                    [str(venv_python), str(entry_path)],
-                    cwd=str(project_dir),
-                    stdout=lf,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    start_new_session=True,  # process group for child kill
+                    [str(venv_python), str(entry_path)], cwd=str(project_dir),
+                    stdout=lf, stderr=subprocess.STDOUT, env=env,
+                    start_new_session=True,
                 )
             self.processes[project_id] = proc
             self.start_times[project_id] = time.time()
             self._update_db_status(project_id, "running", proc.pid)
-            logger.info(f"Started {project_id} (PID {proc.pid})")
+            logger.info("Started %s (PID %s)", project_id, proc.pid)
             return True, f"Started. PID: {proc.pid}"
-        except Exception as e:
-            logger.exception(f"Failed to start {project_id}")
-            return False, str(e)
+        except Exception as exc:
+            logger.exception("Failed to start %s", project_id)
+            return False, str(exc)
 
     def stop(self, project_id: str, timeout: int = 10) -> tuple[bool, str]:
         proc = self.processes.get(project_id)
-        if proc is None or proc.poll() is not None:
-            self._update_db_status(project_id, "stopped", None)
-            return False, "Project is not running."
-
+        pid = self._pid(proc) if proc is not None else None
+        if not pid:
+            record = db.projects.read().get("projects", {}).get(project_id, {})
+            saved_pid = record.get("pid")
+            if saved_pid and self._valid_project_process(project_id, int(saved_pid)):
+                pid = int(saved_pid)
+            else:
+                self.processes.pop(project_id, None)
+                self.start_times.pop(project_id, None)
+                self._update_db_status(project_id, "stopped", None)
+                return False, "Project is not running."
         try:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGTERM)
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
         except ProcessLookupError:
             pass
-        except Exception as e:
-            logger.warning(f"killpg failed for {project_id}: {e}")
-
+        except Exception as exc:
+            logger.warning("Graceful stop failed for %s: %s", project_id, exc)
         try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait(timeout=5)
-
-        del self.processes[project_id]
+            psutil.Process(pid).wait(timeout=timeout)
+        except (psutil.NoSuchProcess, psutil.TimeoutExpired):
+            pass
+        except psutil.Error:
+            pass
+        # Kill any remaining process group members if graceful shutdown timed out.
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        self.processes.pop(project_id, None)
         self.start_times.pop(project_id, None)
         self._update_db_status(project_id, "stopped", None)
-        logger.info(f"Stopped {project_id}")
+        logger.info("Stopped %s", project_id)
         return True, "Stopped."
 
     def restart(self, project_id: str, project_dir: Path, entry_file: str) -> tuple[bool, str]:
         self.stop(project_id)
-        time.sleep(0.5)
+        time.sleep(0.3)
         return self.start(project_id, project_dir, entry_file)
 
     def uptime(self, project_id: str) -> str:
         start = self.start_times.get(project_id)
         if not start:
             return "—"
-        secs = int(time.time() - start)
-        h, m, s = secs // 3600, (secs % 3600) // 60, secs % 60
-        return f"{h}h {m}m {s}s"
+        secs = max(0, int(time.time() - start))
+        h, m, sec = secs // 3600, (secs % 3600) // 60, secs % 60
+        return f"{h}h {m}m {sec}s"
 
     def _update_db_status(self, project_id: str, status: str, pid: Optional[int]):
         data = db.projects.read()
@@ -338,12 +401,11 @@ class ProcessManager:
             db.projects.write(data)
 
     def cleanup_dead(self):
-        """Mark dead processes as stopped."""
-        for pid in list(self.processes.keys()):
-            if not self.is_running(pid):
-                del self.processes[pid]
-                self.start_times.pop(pid, None)
-                self._update_db_status(pid, "stopped", None)
+        for project_id in list(self.processes):
+            if not self.is_running(project_id):
+                self.processes.pop(project_id, None)
+                self.start_times.pop(project_id, None)
+                self._update_db_status(project_id, "stopped", None)
 
 
 pm = ProcessManager()
@@ -422,31 +484,37 @@ def validate_zip(zip_path: Path, max_size_mb: int) -> tuple[bool, str]:
         if not zipfile.is_zipfile(zip_path):
             return False, "Not a valid ZIP file."
         with zipfile.ZipFile(zip_path, "r") as zf:
+            total = 0
             for info in zf.infolist():
-                # Path traversal
-                if info.filename.startswith("/") or ".." in info.filename:
-                    return False, f"Unsafe path: {info.filename}"
-                # Symlink
-                if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                    return False, f"Symlink not allowed: {info.filename}"
-                # Total uncompressed
-            total = sum(i.file_size for i in zf.infolist())
-            if total > max_size_mb * 1024 * 1024 * 3:
-                return False, f"Extracted size too large: {human_size(total)}"
+                name = info.filename.replace("\\", "/")
+                parts = Path(name).parts
+                mode = (info.external_attr >> 16) & 0o170000
+                if name.startswith("/") or ".." in parts or mode == 0o120000:
+                    return False, f"Unsafe ZIP entry: {info.filename}"
+                if mode not in (0, 0o100000, 0o040000):
+                    return False, f"Unsupported ZIP entry: {info.filename}"
+                total += info.file_size
+                if total > max_size_mb * 1024 * 1024 * 3:
+                    return False, f"Extracted size too large: {human_size(total)}"
         return True, "OK"
-    except Exception as e:
-        return False, str(e)
+    except Exception as exc:
+        return False, str(exc)
 
 
 def safe_extract(zip_path: Path, dest: Path):
+    root = dest.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
-            if info.filename.startswith("/") or ".." in info.filename:
+            name = info.filename.replace("\\", "/")
+            target = (dest / name).resolve()
+            if not target.is_relative_to(root):
+                raise ValueError(f"Unsafe ZIP path: {info.filename}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
                 continue
-            target = dest / info.filename
-            if not str(target.resolve()).startswith(str(dest.resolve())):
-                continue
-            zf.extract(info, dest)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
 
 
 def detect_entry(project_dir: Path) -> Optional[str]:
@@ -475,24 +543,46 @@ def find_project_root(extract_dir: Path) -> Path:
 
 class ResourceMonitor:
     @staticmethod
+    def _cgroup_memory():
+        """Return (used_bytes, limit_bytes) when Linux cgroup data is available."""
+        candidates = [
+            (Path("/sys/fs/cgroup/memory.current"), Path("/sys/fs/cgroup/memory.max")),
+            (Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"), Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")),
+        ]
+        for used_file, limit_file in candidates:
+            try:
+                used = int(used_file.read_text().strip())
+                raw_limit = limit_file.read_text().strip()
+                limit = int(raw_limit) if raw_limit != "max" else 0
+                if limit > 0 and limit < 1 << 60:
+                    return used, limit
+            except (OSError, ValueError):
+                continue
+        return None, None
+
+    @staticmethod
     def get_stats() -> dict:
         mem = psutil.virtual_memory()
-        cpu = psutil.cpu_percent(interval=0.5)
+        c_used, c_limit = ResourceMonitor._cgroup_memory()
+        if c_used is not None and c_limit is not None:
+            ram_used = c_used // (1024 * 1024)
+            ram_total = c_limit // (1024 * 1024)
+            ram_percent = min(100.0, c_used * 100 / c_limit)
+        else:
+            ram_used = mem.used // (1024 * 1024)
+            ram_total = mem.total // (1024 * 1024)
+            ram_percent = mem.percent
+        cpu = psutil.cpu_percent(interval=0.2)
         disk = psutil.disk_usage(str(BASE_DIR))
-        data = db.projects.read()
-        projects = data.get("projects", {})
+        projects = db.projects.read().get("projects", {})
         running = sum(1 for p in projects.values() if p.get("status") == "running")
         return {
-            "ram_total_mb": mem.total // (1024 * 1024),
-            "ram_used_mb": mem.used // (1024 * 1024),
-            "ram_percent": mem.percent,
-            "cpu_percent": cpu,
+            "ram_total_mb": ram_total, "ram_used_mb": ram_used,
+            "ram_percent": ram_percent, "cpu_percent": cpu,
             "disk_total_gb": disk.total / (1024 ** 3),
             "disk_used_gb": disk.used / (1024 ** 3),
-            "disk_percent": disk.percent,
-            "total_projects": len(projects),
-            "running": running,
-            "stopped": len(projects) - running,
+            "disk_percent": disk.percent, "total_projects": len(projects),
+            "running": running, "stopped": len(projects) - running,
         }
 
     @staticmethod
@@ -500,12 +590,8 @@ class ResourceMonitor:
         stats = ResourceMonitor.get_stats()
         if stats["ram_used_mb"] > MAX_RAM_MB:
             return False, f"RAM limit exceeded ({stats['ram_used_mb']} MB > {MAX_RAM_MB} MB)."
-        if stats["cpu_percent"] > 90:
-            return False, f"CPU too high ({stats['cpu_percent']:.0f}%)."
-        settings = db.settings.read()
-        max_proj = settings.get("max_projects", MAX_PROJECTS)
-        if stats["total_projects"] >= max_proj:
-            return False, f"Max projects limit reached ({max_proj})."
+        if stats["cpu_percent"] > 95:
+            return False, f"CPU too high ({stats['cpu_percent']:.0f}%). Try again later."
         return True, "OK"
 
 
@@ -657,14 +743,14 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         elif data.startswith("start:"):
             pid = data.split(":", 1)[1]
-            ok, msg = monitor.can_start_new()
-            if not ok:
-                await query.answer(msg, show_alert=True)
-                return
             projects = db.projects.read().get("projects", {})
             p = projects.get(pid)
             if not p:
                 await query.answer("Project not found.", show_alert=True)
+                return
+            ok, msg = monitor.can_start_new()
+            if not ok:
+                await query.answer(msg, show_alert=True)
                 return
             proj_dir = PROJECTS_DIR / pid
             success, result = pm.start(pid, proj_dir, p.get("entry_file", "main.py"))
@@ -708,8 +794,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pid = data.split(":", 1)[1]
             proj_dir = PROJECTS_DIR / pid
             await query.edit_message_text("⏳ Creating venv and installing dependencies...")
-            ok1, msg1 = dep_mgr.create_venv(proj_dir)
-            ok2, msg2 = dep_mgr.install_requirements(proj_dir)
+            ok1, msg1 = await asyncio.to_thread(dep_mgr.create_venv, proj_dir)
+            ok2, msg2 = await asyncio.to_thread(dep_mgr.install_requirements, proj_dir)
             deps = db.dependencies.read()
             deps.setdefault("projects", {})[pid] = {
                 "last_install": now_iso(),
@@ -833,7 +919,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @require_admin
 async def handle_zip_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
-    if not doc.file_name.lower().endswith(".zip"):
+    if not (doc.file_name or "").lower().endswith(".zip"):
         await update.message.reply_text("❌ Please send a .zip file.")
         return
 
@@ -941,7 +1027,7 @@ async def monitor_loop(app: Application):
 # ============================================================
 
 def main():
-    if not BOT_TOKEN or OWNER_ID == 0:
+    if not BOT_TOKEN or OWNER_ID <= 0:
         print("ERROR: Set BOT_TOKEN and OWNER_ID in .env")
         sys.exit(1)
 
